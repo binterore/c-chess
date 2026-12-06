@@ -17,7 +17,7 @@ if [ -n "$PID" ]; then
 fi
 
 echo "=== 正在启动本地生产服务 (端口: $PORT) ==="
-nohup npx tsx server/index.ts > server.log 2>&1 &
+PORT="$PORT" nohup node dist-server/index.mjs > server.log 2>&1 &
 NEW_PID=$!
 disown $NEW_PID 2>/dev/null || true
 sleep 2
