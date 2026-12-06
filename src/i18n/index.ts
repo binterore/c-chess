@@ -200,6 +200,7 @@ export const copy = {
     agreement: '握手言和',
     repetitionDraw: '三次重复，判和',
     perpetualCheck: '长将判负',
+    perpetualChase: '长捉判负',
     replay: '再弈一局',
     review: '复盘棋谱',
     home: '回到门庭',

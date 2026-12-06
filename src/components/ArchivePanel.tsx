@@ -95,18 +95,28 @@ export function ArchivePanel({ records, profile, onReplay, onImport, onExport, o
         </div>
 
         <div className="account-sync">
-          <div><KeyRound size={16} /><span><strong>跨设备同步码</strong><small>在另一台设备输入同一同步码即可读取服务端棋谱与战绩</small></span></div>
+          <div><KeyRound size={16} /><span><strong>跨设备同步码（私密）</strong><small>仅用于本人在其他设备恢复档案，切勿分享给他人</small></span></div>
           <code>{profile.id}</code>
           <button onClick={() => void navigator.clipboard.writeText(profile.id)}><Copy size={14} />复制</button>
           <span className="sync-input"><input value={syncCode} onChange={(event) => setSyncCode(event.target.value)} placeholder="粘贴同步码" /><button onClick={() => { if (setPlayerToken(syncCode)) window.location.reload(); }}>切换档案</button></span>
         </div>
 
         <div className="friends-panel">
-          <div className="friends-heading"><strong>好友棋手</strong><span>{friends.length} 位</span></div>
-          <div className="friends-add"><input value={friendCode} onChange={(event) => setFriendCode(event.target.value)} placeholder="输入对方同步码添加好友" /><button onClick={() => { if (friendCode.trim()) { onAddFriend(friendCode); setFriendCode(''); } }}>添加</button></div>
+          <div className="friends-heading">
+            <strong>好友棋手</strong>
+            <span>{friends.length} 位</span>
+          </div>
+          {profile.friendCode && (
+            <div className="friends-add">
+              <small>我的好友码：</small>
+              <code>{profile.friendCode}</code>
+              <button onClick={() => void navigator.clipboard.writeText(profile.friendCode!)}><Copy size={14} />复制好友码</button>
+            </div>
+          )}
+          <div className="friends-add"><input value={friendCode} onChange={(event) => setFriendCode(event.target.value)} placeholder="输入对方好友码添加好友" /><button onClick={() => { if (friendCode.trim()) { onAddFriend(friendCode.trim().toUpperCase()); setFriendCode(''); } }}>添加</button></div>
           <div className="friends-list">
-            {friends.length === 0 ? <small>添加好友后，双方档案、战绩和残局进度可通过服务端同步。</small> : friends.map((friend) => (
-              <span key={friend.id}><b>{friend.name}</b><small>{friend.gamesPlayed} 局 · {friend.gamesPlayed ? Math.round((friend.wins / friend.gamesPlayed) * 100) : 0}% 胜率</small><button onClick={() => onRemoveFriend(friend.id)}>移除</button></span>
+            {friends.length === 0 ? <small>添加好友后，双方可通过公开好友码查看战绩与残局进度。</small> : friends.map((friend) => (
+              <span key={friend.friendCode ?? friend.id}><b>{friend.name}</b><small>{friend.gamesPlayed} 局 · {friend.gamesPlayed ? Math.round((friend.wins / friend.gamesPlayed) * 100) : 0}% 胜率</small><button onClick={() => onRemoveFriend(friend.friendCode ?? friend.id)}>移除</button></span>
             ))}
           </div>
         </div>

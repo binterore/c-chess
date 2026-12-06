@@ -10,6 +10,42 @@ import {
 const BOARD_WIDTH = 9;
 const BOARD_HEIGHT = 10;
 
+const ORTHOGONAL_DIRS: ReadonlyArray<readonly [number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1]
+];
+
+const DIAGONAL_DIRS: ReadonlyArray<readonly [number, number]> = [
+  [1, 1],
+  [1, -1],
+  [-1, 1],
+  [-1, -1]
+];
+
+const HORSE_STEPS: ReadonlyArray<readonly [number, number, number, number]> = [
+  [2, 1, 1, 0],
+  [2, -1, 1, 0],
+  [-2, 1, -1, 0],
+  [-2, -1, -1, 0],
+  [1, 2, 0, 1],
+  [-1, 2, 0, 1],
+  [1, -2, 0, -1],
+  [-1, -2, 0, -1]
+];
+
+const REVERSE_HORSE_ATTACKS: ReadonlyArray<readonly [number, number, number, number]> = [
+  [-2, -1, -1, -1],
+  [-2, 1, -1, 1],
+  [2, -1, 1, -1],
+  [2, 1, 1, 1],
+  [-1, -2, -1, -1],
+  [1, -2, 1, -1],
+  [-1, 2, -1, 1],
+  [1, 2, 1, 1]
+];
+
 const RED_BACK_RANK: Array<'chariot' | 'horse' | 'elephant' | 'advisor' | 'general' | 'advisor' | 'elephant' | 'horse' | 'chariot'> = [
   'chariot',
   'horse',
@@ -64,9 +100,19 @@ export function isInPalace(color: PieceColor, position: Position): boolean {
 }
 
 export function findGeneral(board: BoardState, color: PieceColor): Position | null {
+  const minY = color === 'red' ? 7 : 0;
+  const maxY = color === 'red' ? 9 : 2;
+  for (let y = minY; y <= maxY; y += 1) {
+    const row = board[y];
+    for (let x = 3; x <= 5; x += 1) {
+      const piece = row[x];
+      if (piece?.type === 'general' && piece.color === color) return [x, y];
+    }
+  }
   for (let y = 0; y < BOARD_HEIGHT; y += 1) {
+    const row = board[y];
     for (let x = 0; x < BOARD_WIDTH; x += 1) {
-      const piece = board[y][x];
+      const piece = row[x];
       if (piece?.type === 'general' && piece.color === color) return [x, y];
     }
   }
@@ -135,15 +181,15 @@ export function isPseudoLegalMove(board: BoardState, from: Position, to: Positio
     case 'elephant': {
       if (absDx !== 2 || absDy !== 2) return false;
       const staysOnOwnSide = piece.color === 'red' ? to[1] >= 5 : to[1] <= 4;
-      const eye = [from[0] + dx / 2, from[1] + dy / 2] as Position;
-      return staysOnOwnSide && board[eye[1]][eye[0]] === null;
+      const eyeX = from[0] + (dx >> 1);
+      const eyeY = from[1] + (dy >> 1);
+      return staysOnOwnSide && board[eyeY][eyeX] === null;
     }
     case 'horse': {
       if (!((absDx === 1 && absDy === 2) || (absDx === 2 && absDy === 1))) return false;
-      const leg = absDx === 2
-        ? ([from[0] + dx / 2, from[1]] as Position)
-        : ([from[0], from[1] + dy / 2] as Position);
-      return board[leg[1]][leg[0]] === null;
+      const legX = absDx === 2 ? from[0] + (dx >> 1) : from[0];
+      const legY = absDx === 2 ? from[1] : from[1] + (dy >> 1);
+      return board[legY][legX] === null;
     }
     case 'chariot':
       return (dx === 0 || dy === 0) && countPiecesBetween(board, from, to) === 0;
@@ -160,82 +206,269 @@ export function isPseudoLegalMove(board: BoardState, from: Position, to: Positio
 }
 
 export function getPseudoLegalMoves(board: BoardState, from: Position): Position[] {
-  const piece = board[from[1]]?.[from[0]];
+  const [fx, fy] = from;
+  const piece = board[fy]?.[fx];
   if (!piece) return [];
   const moves: Position[] = [];
+  const ownColor = piece.color;
 
-  if (piece.type === 'chariot') {
-    const directions: Position[] = [
-      [1, 0],
-      [-1, 0],
-      [0, 1],
-      [0, -1]
-    ];
-    for (const [dx, dy] of directions) {
-      let x = from[0] + dx;
-      let y = from[1] + dy;
-      while (x >= 0 && x < BOARD_WIDTH && y >= 0 && y < BOARD_HEIGHT) {
-        const to: Position = [x, y];
-        const target = board[y][x];
-        if (target?.color !== piece.color) moves.push(to);
-        if (target) break;
-        x += dx;
-        y += dy;
+  switch (piece.type) {
+    case 'chariot': {
+      for (const [dx, dy] of ORTHOGONAL_DIRS) {
+        let x = fx + dx;
+        let y = fy + dy;
+        while (x >= 0 && x < BOARD_WIDTH && y >= 0 && y < BOARD_HEIGHT) {
+          const target = board[y][x];
+          if (target?.color !== ownColor) moves.push([x, y]);
+          if (target) break;
+          x += dx;
+          y += dy;
+        }
       }
+      return moves;
     }
-    return moves;
+    case 'cannon': {
+      for (const [dx, dy] of ORTHOGONAL_DIRS) {
+        let x = fx + dx;
+        let y = fy + dy;
+        let screens = 0;
+        while (x >= 0 && x < BOARD_WIDTH && y >= 0 && y < BOARD_HEIGHT) {
+          const target = board[y][x];
+          if (!target) {
+            if (screens === 0) moves.push([x, y]);
+          } else if (screens === 0) {
+            screens = 1;
+          } else {
+            if (target.color !== ownColor) moves.push([x, y]);
+            break;
+          }
+          x += dx;
+          y += dy;
+        }
+      }
+      return moves;
+    }
+    case 'horse': {
+      for (const [dx, dy, legDx, legDy] of HORSE_STEPS) {
+        const tx = fx + dx;
+        const ty = fy + dy;
+        if (tx < 0 || tx >= BOARD_WIDTH || ty < 0 || ty >= BOARD_HEIGHT) continue;
+        if (board[fy + legDy][fx + legDx] !== null) continue;
+        const target = board[ty][tx];
+        if (target?.color !== ownColor) moves.push([tx, ty]);
+      }
+      return moves;
+    }
+    case 'elephant': {
+      const minY = ownColor === 'red' ? 5 : 0;
+      const maxY = ownColor === 'red' ? 9 : 4;
+      for (const [dx, dy] of DIAGONAL_DIRS) {
+        const tx = fx + dx * 2;
+        const ty = fy + dy * 2;
+        if (tx < 0 || tx >= BOARD_WIDTH || ty < minY || ty > maxY) continue;
+        if (board[fy + dy][fx + dx] !== null) continue;
+        const target = board[ty][tx];
+        if (target?.color !== ownColor) moves.push([tx, ty]);
+      }
+      return moves;
+    }
+    case 'advisor': {
+      const minY = ownColor === 'red' ? 7 : 0;
+      const maxY = ownColor === 'red' ? 9 : 2;
+      for (const [dx, dy] of DIAGONAL_DIRS) {
+        const tx = fx + dx;
+        const ty = fy + dy;
+        if (tx < 3 || tx > 5 || ty < minY || ty > maxY) continue;
+        const target = board[ty][tx];
+        if (target?.color !== ownColor) moves.push([tx, ty]);
+      }
+      return moves;
+    }
+    case 'general': {
+      const minY = ownColor === 'red' ? 7 : 0;
+      const maxY = ownColor === 'red' ? 9 : 2;
+      for (const [dx, dy] of ORTHOGONAL_DIRS) {
+        const tx = fx + dx;
+        const ty = fy + dy;
+        if (tx < 3 || tx > 5 || ty < minY || ty > maxY) continue;
+        const target = board[ty][tx];
+        if (target?.color !== ownColor) moves.push([tx, ty]);
+      }
+      const enemyColor: PieceColor = ownColor === 'red' ? 'black' : 'red';
+      const stepY = ownColor === 'red' ? -1 : 1;
+      for (let y = fy + stepY; y >= 0 && y < BOARD_HEIGHT; y += stepY) {
+        const occupant = board[y][fx];
+        if (!occupant) continue;
+        if (occupant.color === enemyColor && occupant.type === 'general') moves.push([fx, y]);
+        break;
+      }
+      return moves;
+    }
+    case 'soldier': {
+      const forwardY = fy + (ownColor === 'red' ? -1 : 1);
+      if (forwardY >= 0 && forwardY < BOARD_HEIGHT && board[forwardY][fx]?.color !== ownColor) {
+        moves.push([fx, forwardY]);
+      }
+      const crossedRiver = ownColor === 'red' ? fy <= 4 : fy >= 5;
+      if (crossedRiver) {
+        if (fx > 0 && board[fy][fx - 1]?.color !== ownColor) moves.push([fx - 1, fy]);
+        if (fx < BOARD_WIDTH - 1 && board[fy][fx + 1]?.color !== ownColor) moves.push([fx + 1, fy]);
+      }
+      return moves;
+    }
+    default:
+      return moves;
   }
+}
 
-  if (piece.type === 'cannon') {
-    const directions: Position[] = [
-      [1, 0],
-      [-1, 0],
-      [0, 1],
-      [0, -1]
-    ];
-    for (const [dx, dy] of directions) {
-      let x = from[0] + dx;
-      let y = from[1] + dy;
-      let screens = 0;
-      while (x >= 0 && x < BOARD_WIDTH && y >= 0 && y < BOARD_HEIGHT) {
-        const target = board[y][x];
-        if (!target) {
-          if (screens === 0) moves.push([x, y]);
-        } else if (screens === 0) {
+export function isSquareAttackedBy(
+  board: BoardState,
+  target: Position,
+  attacker: PieceColor,
+  includePalaceAndElephant = true
+): boolean {
+  const [tx, ty] = target;
+
+  // 1. Orthogonal rays: chariot, cannon, and flying general
+  for (const [dx, dy] of ORTHOGONAL_DIRS) {
+    let x = tx + dx;
+    let y = ty + dy;
+    let screens = 0;
+    while (x >= 0 && x < BOARD_WIDTH && y >= 0 && y < BOARD_HEIGHT) {
+      const piece = board[y][x];
+      if (piece) {
+        if (screens === 0) {
+          if (piece.color === attacker) {
+            if (piece.type === 'chariot') return true;
+            if (piece.type === 'general') {
+              const targetPiece = board[ty][tx];
+              if (dx === 0 && targetPiece?.type === 'general' && targetPiece.color !== attacker) return true;
+              if (includePalaceAndElephant && isInPalace(attacker, target) && Math.abs(tx - x) + Math.abs(ty - y) === 1) {
+                return true;
+              }
+            }
+          }
           screens = 1;
         } else {
-          if (target.color !== piece.color) moves.push([x, y]);
+          if (piece.color === attacker && piece.type === 'cannon') return true;
           break;
         }
-        x += dx;
-        y += dy;
       }
+      x += dx;
+      y += dy;
     }
-    return moves;
   }
 
-  for (let y = 0; y < BOARD_HEIGHT; y += 1) {
-    for (let x = 0; x < BOARD_WIDTH; x += 1) {
-      const to: Position = [x, y];
-      if (isPseudoLegalMove(board, from, to)) moves.push(to);
+  // 2. Horse attacks (reverse lookup with leg check)
+  for (const [dx, dy, legDx, legDy] of REVERSE_HORSE_ATTACKS) {
+    const hx = tx + dx;
+    const hy = ty + dy;
+    if (hx < 0 || hx >= BOARD_WIDTH || hy < 0 || hy >= BOARD_HEIGHT) continue;
+    const piece = board[hy][hx];
+    if (piece?.color === attacker && piece.type === 'horse' && board[ty + legDy][tx + legDx] === null) {
+      return true;
     }
   }
-  return moves;
+
+  // 3. Soldier attacks
+  const soldierFromY = attacker === 'red' ? ty + 1 : ty - 1;
+  if (soldierFromY >= 0 && soldierFromY < BOARD_HEIGHT) {
+    const p = board[soldierFromY][tx];
+    if (p?.color === attacker && p.type === 'soldier') return true;
+  }
+  const attackerCrossedHere = attacker === 'red' ? ty <= 4 : ty >= 5;
+  if (attackerCrossedHere) {
+    if (tx > 0) {
+      const left = board[ty][tx - 1];
+      if (left?.color === attacker && left.type === 'soldier') return true;
+    }
+    if (tx < BOARD_WIDTH - 1) {
+      const right = board[ty][tx + 1];
+      if (right?.color === attacker && right.type === 'soldier') return true;
+    }
+  }
+
+  if (!includePalaceAndElephant) return false;
+
+  // 4. Advisor attacks (only if target is inside attacker's palace)
+  if (isInPalace(attacker, target)) {
+    for (const [dx, dy] of DIAGONAL_DIRS) {
+      const ax = tx + dx;
+      const ay = ty + dy;
+      if (!isInPalace(attacker, [ax, ay])) continue;
+      const p = board[ay][ax];
+      if (p?.color === attacker && p.type === 'advisor') return true;
+    }
+  }
+
+  // 5. Elephant attacks (only if target is on attacker's side of river)
+  const onAttackerSide = attacker === 'red' ? ty >= 5 : ty <= 4;
+  if (onAttackerSide) {
+    for (const [dx, dy] of DIAGONAL_DIRS) {
+      const ex = tx + dx * 2;
+      const ey = ty + dy * 2;
+      if (ex < 0 || ex >= BOARD_WIDTH || ey < 0 || ey >= BOARD_HEIGHT) continue;
+      const elephantOnOwnSide = attacker === 'red' ? ey >= 5 : ey <= 4;
+      if (!elephantOnOwnSide) continue;
+      if (board[ty + dy][tx + dx] !== null) continue;
+      const p = board[ey][ex];
+      if (p?.color === attacker && p.type === 'elephant') return true;
+    }
+  }
+
+  return false;
 }
 
 export function isInCheck(board: BoardState, color: PieceColor): boolean {
   const general = findGeneral(board, color);
   if (!general) return true;
-  if (areGeneralsFacing(board)) return true;
   const enemy: PieceColor = color === 'red' ? 'black' : 'red';
-
-  for (let y = 0; y < BOARD_HEIGHT; y += 1) {
-    for (let x = 0; x < BOARD_WIDTH; x += 1) {
-      const piece = board[y][x];
-      if (piece?.color === enemy && isPseudoLegalMove(board, [x, y], general)) return true;
-    }
-  }
+  const insideOwnPalace = isInPalace(color, general);
+  if (isSquareAttackedBy(board, general, enemy, !insideOwnPalace)) return true;
+  // Also guard against flying general when generals are not in standard palace positions
+  if (!insideOwnPalace && areGeneralsFacing(board)) return true;
   return false;
+}
+
+export function applyBoardMove(board: BoardState, from: Position, to: Position): BoardState {
+  const [fx, fy] = from;
+  const [tx, ty] = to;
+  const piece = board[fy]?.[fx];
+  if (!piece) return board.slice();
+  const next = board.slice();
+  if (fy === ty) {
+    const row = board[fy].slice();
+    row[tx] = piece;
+    row[fx] = null;
+    next[fy] = row;
+  } else {
+    const fromRow = board[fy].slice();
+    const toRow = board[ty].slice();
+    fromRow[fx] = null;
+    toRow[tx] = piece;
+    next[fy] = fromRow;
+    next[ty] = toRow;
+  }
+  return next;
+}
+
+export function isLegalMoveMutable(
+  board: BoardState,
+  from: Position,
+  to: Position,
+  turn: PieceColor
+): boolean {
+  const [fx, fy] = from;
+  const [tx, ty] = to;
+  const piece = board[fy]?.[fx];
+  if (!piece || piece.color !== turn) return false;
+  const captured = board[ty][tx];
+  board[ty][tx] = piece;
+  board[fy][fx] = null;
+  const legal = !isInCheck(board, turn);
+  board[fy][fx] = piece;
+  board[ty][tx] = captured;
+  return legal;
 }
 
 export function isLegalMove(
@@ -246,26 +479,59 @@ export function isLegalMove(
 ): boolean {
   const piece = board[from[1]]?.[from[0]];
   if (!piece || piece.color !== turn || !isPseudoLegalMove(board, from, to)) return false;
-  const next = cloneBoard(board);
-  next[to[1]][to[0]] = piece;
-  next[from[1]][from[0]] = null;
+  const next = applyBoardMove(board, from, to);
   return !isInCheck(next, turn);
 }
 
 export function getLegalMoves(board: BoardState, from: Position, turn: PieceColor): Position[] {
   const piece = board[from[1]]?.[from[0]];
   if (!piece || piece.color !== turn) return [];
-  return getPseudoLegalMoves(board, from).filter((to) => isLegalMove(board, from, to, turn));
+  return getPseudoLegalMoves(board, from).filter((to) => {
+    const next = applyBoardMove(board, from, to);
+    return !isInCheck(next, turn);
+  });
 }
 
 export function getAllLegalMoves(board: BoardState, turn: PieceColor): Array<{ from: Position; to: Position }> {
   const moves: Array<{ from: Position; to: Position }> = [];
   for (let y = 0; y < BOARD_HEIGHT; y += 1) {
+    const row = board[y];
     for (let x = 0; x < BOARD_WIDTH; x += 1) {
-      const piece = board[y][x];
+      const piece = row[x];
       if (!piece || piece.color !== turn) continue;
       const from: Position = [x, y];
-      for (const to of getLegalMoves(board, from, turn)) moves.push({ from, to });
+      const pseudo = getPseudoLegalMoves(board, from);
+      for (const to of pseudo) {
+        const next = applyBoardMove(board, from, to);
+        if (!isInCheck(next, turn)) moves.push({ from, to });
+      }
+    }
+  }
+  return moves;
+}
+
+export function getAllLegalMovesMutable(
+  board: BoardState,
+  turn: PieceColor
+): Array<{ from: Position; to: Position; captured: Piece | null }> {
+  const moves: Array<{ from: Position; to: Position; captured: Piece | null }> = [];
+  for (let y = 0; y < BOARD_HEIGHT; y += 1) {
+    const row = board[y];
+    for (let x = 0; x < BOARD_WIDTH; x += 1) {
+      const piece = row[x];
+      if (!piece || piece.color !== turn) continue;
+      const from: Position = [x, y];
+      const pseudo = getPseudoLegalMoves(board, from);
+      for (const to of pseudo) {
+        const [tx, ty] = to;
+        const captured = board[ty][tx];
+        board[ty][tx] = piece;
+        board[y][x] = null;
+        const legal = !isInCheck(board, turn);
+        board[y][x] = piece;
+        board[ty][tx] = captured;
+        if (legal) moves.push({ from, to, captured });
+      }
     }
   }
   return moves;
@@ -273,21 +539,18 @@ export function getAllLegalMoves(board: BoardState, turn: PieceColor): Array<{ f
 
 export function hasAnyLegalMove(board: BoardState, turn: PieceColor): boolean {
   for (let y = 0; y < BOARD_HEIGHT; y += 1) {
+    const row = board[y];
     for (let x = 0; x < BOARD_WIDTH; x += 1) {
-      const piece = board[y][x];
-      if (piece?.color === turn && getLegalMoves(board, [x, y], turn).length > 0) return true;
+      const piece = row[x];
+      if (!piece || piece.color !== turn) continue;
+      const from: Position = [x, y];
+      for (const to of getPseudoLegalMoves(board, from)) {
+        const next = applyBoardMove(board, from, to);
+        if (!isInCheck(next, turn)) return true;
+      }
     }
   }
   return false;
-}
-
-export function applyBoardMove(board: BoardState, from: Position, to: Position): BoardState {
-  const next = cloneBoard(board);
-  const piece = next[from[1]][from[0]];
-  if (!piece) return next;
-  next[to[1]][to[0]] = piece;
-  next[from[1]][from[0]] = null;
-  return next;
 }
 
 export function positionKey(board: BoardState, turn: PieceColor): string {
@@ -337,9 +600,33 @@ export function toChineseNotation(board: BoardState, from: Position, to: Positio
 
   peers.sort((a, b) => (piece.color === 'red' ? a - b : b - a));
   const sameFile = peers.length > 1;
-  const prefix = sameFile
-    ? `${duplicateMarker(peers.indexOf(from[1]), peers.length)}${PIECE_NAMES[piece.color][piece.type]}`
-    : `${PIECE_NAMES[piece.color][piece.type]}${fileLabel(piece.color, from[0])}`;
+  let prefix: string;
+
+  if (sameFile) {
+    // Traditional Xiangqi rule: when soldiers have duplicates on 2+ different files,
+    // disambiguate with the file number (e.g. 前兵七平六 / 后卒3进1).
+    let multiFileSoldierConflict = false;
+    if (piece.type === 'soldier') {
+      for (let x = 0; x < BOARD_WIDTH; x += 1) {
+        if (x === from[0]) continue;
+        let countOnOtherFile = 0;
+        for (let y = 0; y < BOARD_HEIGHT; y += 1) {
+          const candidate = board[y][x];
+          if (candidate?.color === piece.color && candidate.type === 'soldier') countOnOtherFile += 1;
+        }
+        if (countOnOtherFile > 1) {
+          multiFileSoldierConflict = true;
+          break;
+        }
+      }
+    }
+    const marker = duplicateMarker(peers.indexOf(from[1]), peers.length);
+    prefix = multiFileSoldierConflict
+      ? `${marker}${PIECE_NAMES[piece.color][piece.type]}${fileLabel(piece.color, from[0])}`
+      : `${marker}${PIECE_NAMES[piece.color][piece.type]}`;
+  } else {
+    prefix = `${PIECE_NAMES[piece.color][piece.type]}${fileLabel(piece.color, from[0])}`;
+  }
 
   const dx = to[0] - from[0];
   const dy = to[1] - from[1];

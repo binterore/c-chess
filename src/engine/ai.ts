@@ -7,12 +7,16 @@ import type {
   Position
 } from '../types/chess';
 import {
-  applyBoardMove,
-  getAllLegalMoves,
-  isInCheck,
-  positionKey
+  cloneBoard,
+  getAllLegalMovesMutable,
+  isInCheck
 } from './rules';
 import { findOpeningMove } from './openings';
+import {
+  computeZobristHash,
+  pieceZobristKey,
+  SIDE_TO_MOVE_KEY
+} from './zobrist';
 
 const PIECE_VALUES: Record<PieceType, number> = {
   general: 100000,
@@ -23,6 +27,10 @@ const PIECE_VALUES: Record<PieceType, number> = {
   elephant: 240,
   soldier: 120
 };
+
+const MATE_SCORE = 900000;
+const MATE_THRESHOLD = 800000;
+const MAX_TT_ENTRIES = 80_000;
 
 const POSITION_TABLES: Partial<Record<PieceType, number[][]>> = {
   soldier: [
@@ -78,11 +86,31 @@ const POSITION_TABLES: Partial<Record<PieceType, number[][]>> = {
 interface SearchMove {
   from: Position;
   to: Position;
-  captured?: Piece;
+  captured: Piece | null;
   order: number;
 }
 
-interface SearchResult {
+interface PackedMove {
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+}
+
+interface TTEntry {
+  depth: number;
+  score: number;
+  bound: 'exact' | 'lower' | 'upper';
+  bestMove?: PackedMove;
+}
+
+interface RootCandidate {
+  from: Position;
+  to: Position;
+  score: number;
+}
+
+export interface SearchResult {
   from: Position;
   to: Position;
   score: number;
@@ -96,21 +124,51 @@ interface SearchContext {
   deadline: number;
   nodes: number;
   stopped: boolean;
-  table: Map<string, { depth: number; score: number; bound: 'exact' | 'lower' | 'upper' }>;
-  killers: Map<number, SearchMove[]>;
+  table: Map<bigint, TTEntry>;
+  killers: Map<number, PackedMove[]>;
 }
 
-const LEVEL_CONFIG: Record<AiLevel, { depth: number; time: number; quiescence: number; noise: number }> = {
-  easy: { depth: 2, time: 300, quiescence: 1, noise: 120 },
-  medium: { depth: 4, time: 900, quiescence: 2, noise: 30 },
-  hard: { depth: 6, time: 1800, quiescence: 3, noise: 0 }
+const LEVEL_CONFIG: Record<AiLevel, { depth: number; time: number; quiescence: number; noise: number; maxCandidates: number }> = {
+  easy: { depth: 2, time: 300, quiescence: 2, noise: 90, maxCandidates: 3 },
+  medium: { depth: 4, time: 900, quiescence: 3, noise: 24, maxCandidates: 2 },
+  hard: { depth: 6, time: 1800, quiescence: 4, noise: 0, maxCandidates: 1 }
 };
+
+function sameMove(a: PackedMove | undefined, from: Position, to: Position): boolean {
+  return Boolean(a && a.fromX === from[0] && a.fromY === from[1] && a.toX === to[0] && a.toY === to[1]);
+}
+
+function toTTScore(score: number, ply: number): number {
+  if (score > MATE_THRESHOLD) return score + ply * 100;
+  if (score < -MATE_THRESHOLD) return score - ply * 100;
+  return score;
+}
+
+function fromTTScore(score: number, ply: number): number {
+  if (score > MATE_THRESHOLD) return score - ply * 100;
+  if (score < -MATE_THRESHOLD) return score + ply * 100;
+  return score;
+}
+
+function storeTT(table: Map<bigint, TTEntry>, hash: bigint, entry: TTEntry): void {
+  if (table.size >= MAX_TT_ENTRIES && !table.has(hash)) {
+    // Evict oldest ~25% entries to keep memory bounded without thrashing
+    let toRemove = MAX_TT_ENTRIES >> 2;
+    for (const key of table.keys()) {
+      table.delete(key);
+      toRemove -= 1;
+      if (toRemove <= 0) break;
+    }
+  }
+  table.set(hash, entry);
+}
 
 function evaluate(board: BoardState, perspective: PieceColor): number {
   let score = 0;
   for (let y = 0; y < 10; y += 1) {
+    const row = board[y];
     for (let x = 0; x < 9; x += 1) {
-      const piece = board[y][x];
+      const piece = row[x];
       if (!piece) continue;
       const tableY = piece.color === 'red' ? y : 9 - y;
       const positional = POSITION_TABLES[piece.type]?.[tableY]?.[x] ?? 0;
@@ -121,32 +179,58 @@ function evaluate(board: BoardState, perspective: PieceColor): number {
   return score;
 }
 
-function terminalScore(board: BoardState, turn: PieceColor, ply: number): number | null {
-  const moves = getAllLegalMoves(board, turn);
-  if (moves.length > 0) return null;
-  return -900000 + ply * 100;
+function makeMove(board: BoardState, hash: bigint, from: Position, to: Position): { piece: Piece; captured: Piece | null; nextHash: bigint } {
+  const [fx, fy] = from;
+  const [tx, ty] = to;
+  const piece = board[fy][fx]!;
+  const captured = board[ty][tx];
+  let nextHash = hash ^ SIDE_TO_MOVE_KEY ^ pieceZobristKey(piece, fx, fy) ^ pieceZobristKey(piece, tx, ty);
+  if (captured) nextHash ^= pieceZobristKey(captured, tx, ty);
+  board[ty][tx] = piece;
+  board[fy][fx] = null;
+  return { piece, captured, nextHash };
 }
 
-function applySearchMove(board: BoardState, move: SearchMove): BoardState {
-  return applyBoardMove(board, move.from, move.to);
+function unmakeMove(board: BoardState, from: Position, to: Position, piece: Piece, captured: Piece | null): void {
+  board[from[1]][from[0]] = piece;
+  board[to[1]][to[0]] = captured;
 }
 
-function orderedMoves(board: BoardState, turn: PieceColor, context?: SearchContext, ply = 0): SearchMove[] {
-  const moves = getAllLegalMoves(board, turn).map(({ from, to }) => {
-    const piece = board[from[1]][from[0]];
-    const captured = board[to[1]][to[0]] ?? undefined;
-    let order = captured ? 200000 + PIECE_VALUES[captured.type] * 10 - PIECE_VALUES[piece!.type] : 0;
-    order += 60 - (Math.abs(4 - to[0]) + Math.abs(4 - to[1])) * 2;
-    const killer = context?.killers.get(ply)?.some((candidate) => candidate.from[0] === from[0] && candidate.from[1] === from[1] && candidate.to[0] === to[0] && candidate.to[1] === to[1]);
-    if (killer) order += 120000;
-    return { from, to, captured, order };
-  });
+function orderedMoves(
+  board: BoardState,
+  turn: PieceColor,
+  context: SearchContext,
+  ply: number,
+  ttBest?: PackedMove,
+  capturesOnly = false
+): SearchMove[] {
+  const legal = getAllLegalMovesMutable(board, turn);
+  const killers = context.killers.get(ply);
+  const moves: SearchMove[] = [];
+
+  for (const { from, to, captured } of legal) {
+    if (capturesOnly && !captured) continue;
+    const piece = board[from[1]][from[0]]!;
+    let order = 0;
+    if (sameMove(ttBest, from, to)) {
+      order = 1_000_000;
+    } else if (captured) {
+      order = 200_000 + PIECE_VALUES[captured.type] * 10 - PIECE_VALUES[piece.type];
+    } else if (killers?.some((candidate) => sameMove(candidate, from, to))) {
+      order = 120_000;
+    } else {
+      order = 60 - (Math.abs(4 - to[0]) + Math.abs(4 - to[1])) * 2;
+    }
+    moves.push({ from, to, captured, order });
+  }
+
   moves.sort((a, b) => b.order - a.order);
   return moves;
 }
 
 function quiescence(
   board: BoardState,
+  hash: bigint,
   turn: PieceColor,
   alpha: number,
   beta: number,
@@ -154,33 +238,47 @@ function quiescence(
   ply: number,
   context: SearchContext
 ): number {
-  if ((context.nodes & 255) === 0 && Date.now() >= context.deadline) {
+  if ((context.nodes & 511) === 0 && Date.now() >= context.deadline) {
     context.stopped = true;
     return evaluate(board, turn);
   }
   context.nodes += 1;
 
-  const standing = evaluate(board, turn);
-  if (depth <= 0) return standing;
-  let best = standing;
-  if (best >= beta) return best;
-  if (best > alpha) alpha = best;
+  const inCheck = isInCheck(board, turn);
+  let best = -Infinity;
+
+  if (!inCheck) {
+    best = evaluate(board, turn);
+    if (depth <= 0) return best;
+    if (best >= beta) return best;
+    if (best > alpha) alpha = best;
+  } else if (depth <= 0) {
+    const evasions = getAllLegalMovesMutable(board, turn);
+    return evasions.length === 0 ? -MATE_SCORE + ply * 100 : evaluate(board, turn);
+  }
 
   const opponent: PieceColor = turn === 'red' ? 'black' : 'red';
-  const captures = orderedMoves(board, turn, context, ply).filter((move) => move.captured || isInCheck(applySearchMove(board, move), opponent));
-  for (const move of captures) {
-    const next = applySearchMove(board, move);
-    const score = -quiescence(next, opponent, -beta, -alpha, depth - 1, ply + 1, context);
-    if (context.stopped) return best;
-    best = Math.max(best, score);
-    alpha = Math.max(alpha, score);
+  const moves = orderedMoves(board, turn, context, ply, undefined, !inCheck);
+  if (inCheck && moves.length === 0) {
+    return -MATE_SCORE + ply * 100;
+  }
+
+  for (const move of moves) {
+    const { piece, captured, nextHash } = makeMove(board, hash, move.from, move.to);
+    const score = -quiescence(board, nextHash, opponent, -beta, -alpha, depth - 1, ply + 1, context);
+    unmakeMove(board, move.from, move.to, piece, captured);
+    if (context.stopped) return best === -Infinity ? evaluate(board, turn) : best;
+    if (score > best) best = score;
+    if (score > alpha) alpha = score;
     if (alpha >= beta) break;
   }
-  return best;
+
+  return best === -Infinity ? evaluate(board, turn) : best;
 }
 
 function negamax(
   board: BoardState,
+  hash: bigint,
   turn: PieceColor,
   depth: number,
   alpha: number,
@@ -189,81 +287,110 @@ function negamax(
   context: SearchContext,
   quiescenceDepth: number
 ): number {
-  if ((context.nodes & 255) === 0 && Date.now() >= context.deadline) {
+  if ((context.nodes & 511) === 0 && Date.now() >= context.deadline) {
     context.stopped = true;
     return evaluate(board, turn);
   }
 
-  const terminal = terminalScore(board, turn, ply);
-  if (terminal !== null) return terminal;
-  if (depth <= 0) return quiescence(board, turn, alpha, beta, quiescenceDepth, ply, context);
-
-  const key = positionKey(board, turn);
-  const cached = context.table.get(key);
+  const cached = context.table.get(hash);
   if (cached && cached.depth >= depth) {
-    if (cached.bound === 'exact') return cached.score;
-    if (cached.bound === 'lower' && cached.score >= beta) return cached.score;
-    if (cached.bound === 'upper' && cached.score <= alpha) return cached.score;
-    if (cached.bound === 'lower') alpha = Math.max(alpha, cached.score);
-    if (cached.bound === 'upper') beta = Math.min(beta, cached.score);
-    if (alpha >= beta) return cached.score;
+    const ttScore = fromTTScore(cached.score, ply);
+    if (cached.bound === 'exact') return ttScore;
+    if (cached.bound === 'lower' && ttScore >= beta) return ttScore;
+    if (cached.bound === 'upper' && ttScore <= alpha) return ttScore;
+    if (cached.bound === 'lower') alpha = Math.max(alpha, ttScore);
+    if (cached.bound === 'upper') beta = Math.min(beta, ttScore);
+    if (alpha >= beta) return ttScore;
+  }
+
+  if (depth <= 0) {
+    return quiescence(board, hash, turn, alpha, beta, quiescenceDepth, ply, context);
+  }
+
+  const moves = orderedMoves(board, turn, context, ply, cached?.bestMove);
+  if (moves.length === 0) {
+    return -MATE_SCORE + ply * 100;
   }
 
   context.nodes += 1;
   const initialAlpha = alpha;
   const opponent: PieceColor = turn === 'red' ? 'black' : 'red';
   let best = -Infinity;
+  let bestMove: PackedMove | undefined;
 
-  for (const move of orderedMoves(board, turn, context, ply)) {
-    const next = applySearchMove(board, move);
-    const score = -negamax(next, opponent, depth - 1, -beta, -alpha, ply + 1, context, quiescenceDepth);
+  for (const move of moves) {
+    const { piece, captured, nextHash } = makeMove(board, hash, move.from, move.to);
+    const score = -negamax(board, nextHash, opponent, depth - 1, -beta, -alpha, ply + 1, context, quiescenceDepth);
+    unmakeMove(board, move.from, move.to, piece, captured);
+
     if (context.stopped) return best === -Infinity ? evaluate(board, turn) : best;
-    best = Math.max(best, score);
-    alpha = Math.max(alpha, score);
+    if (score > best) {
+      best = score;
+      bestMove = { fromX: move.from[0], fromY: move.from[1], toX: move.to[0], toY: move.to[1] };
+    }
+    if (score > alpha) alpha = score;
     if (alpha >= beta) {
-      const killers = context.killers.get(ply) ?? [];
-      if (!killers.some((candidate) => candidate.from[0] === move.from[0] && candidate.from[1] === move.from[1] && candidate.to[0] === move.to[0] && candidate.to[1] === move.to[1])) {
-        context.killers.set(ply, [move, ...killers].slice(0, 2));
+      if (!captured) {
+        const killers = context.killers.get(ply) ?? [];
+        if (!killers.some((candidate) => sameMove(candidate, move.from, move.to))) {
+          const packed: PackedMove = { fromX: move.from[0], fromY: move.from[1], toX: move.to[0], toY: move.to[1] };
+          context.killers.set(ply, [packed, ...killers].slice(0, 2));
+        }
       }
       break;
     }
   }
 
   const bound = best <= initialAlpha ? 'upper' : best >= beta ? 'lower' : 'exact';
-  context.table.set(key, { depth, score: best, bound });
+  storeTT(context.table, hash, { depth, score: toTTScore(best, ply), bound, bestMove });
   return best;
 }
 
 function searchAtDepth(
   board: BoardState,
+  hash: bigint,
   turn: PieceColor,
   depth: number,
   context: SearchContext,
-  quiescenceDepth: number
-): SearchResult | null {
+  quiescenceDepth: number,
+  prevBest?: PackedMove,
+  collectMargin = 0
+): { best: SearchResult; candidates: RootCandidate[] } | null {
   const opponent: PieceColor = turn === 'red' ? 'black' : 'red';
-  const moves = orderedMoves(board, turn, context);
+  const moves = orderedMoves(board, turn, context, 0, prevBest);
+  if (moves.length === 0) return null;
+
   let alpha = -Infinity;
   let best: SearchResult | null = null;
+  const candidates: RootCandidate[] = [];
 
   for (const move of moves) {
-    const next = applySearchMove(board, move);
-    const score = -negamax(next, opponent, depth - 1, -Infinity, -alpha, 1, context, quiescenceDepth);
+    const { piece, captured, nextHash } = makeMove(board, hash, move.from, move.to);
+    // Keep window slightly wider when collecting near-best alternatives for easy/medium noise
+    const searchAlpha = collectMargin > 0 && alpha > -MATE_THRESHOLD ? alpha - collectMargin - 1 : alpha;
+    const score = -negamax(board, nextHash, opponent, depth - 1, -Infinity, -searchAlpha, 1, context, quiescenceDepth);
+    unmakeMove(board, move.from, move.to, piece, captured);
+
     if (context.stopped) break;
-    const candidate: SearchResult = {
-      from: move.from,
-      to: move.to,
-      score,
-      depth,
-      nodes: context.nodes,
-      elapsed: 0,
-      evaluation: evaluate(next, turn)
-    };
-    if (!best || score > best.score) best = candidate;
-    alpha = Math.max(alpha, score);
+
+    candidates.push({ from: move.from, to: move.to, score });
+
+    if (!best || score > best.score) {
+      best = {
+        from: move.from,
+        to: move.to,
+        score,
+        depth,
+        nodes: context.nodes,
+        elapsed: 0,
+        evaluation: score
+      };
+    }
+    if (score > alpha) alpha = score;
   }
 
-  return best;
+  if (!best) return null;
+  return { best, candidates };
 }
 
 export function searchBestMove(
@@ -274,6 +401,9 @@ export function searchBestMove(
 ): SearchResult | null {
   const config = LEVEL_CONFIG[level];
   const began = Date.now();
+  const workingBoard = cloneBoard(board);
+  const rootHash = computeZobristHash(workingBoard, turn);
+
   const context: SearchContext = {
     deadline: began + (overrideTime ?? config.time),
     nodes: 0,
@@ -281,50 +411,69 @@ export function searchBestMove(
     table: new Map(),
     killers: new Map()
   };
-  const legal = orderedMoves(board, turn, context);
+
+  const legal = orderedMoves(workingBoard, turn, context, 0);
   if (legal.length === 0) return null;
 
   const bookChance = level === 'easy' ? 0.2 : level === 'medium' ? 0.38 : 0.55;
-  const bookMove = findOpeningMove(board, turn);
+  const bookMove = findOpeningMove(workingBoard, turn);
   if (bookMove && Math.random() < bookChance) {
+    const score = evaluate(workingBoard, turn);
     return {
       ...bookMove,
-      score: evaluate(board, turn),
+      score,
       depth: 0,
       nodes: 0,
       elapsed: Date.now() - began,
-      evaluation: evaluate(board, turn)
+      evaluation: score
     };
   }
 
-  let completed = searchAtDepth(board, turn, 1, context, config.quiescence) ?? {
+  const depth1 = searchAtDepth(workingBoard, rootHash, turn, 1, context, config.quiescence, undefined, config.noise);
+  let completed: SearchResult = depth1?.best ?? {
     from: legal[0].from,
     to: legal[0].to,
-    score: evaluate(board, turn),
+    score: evaluate(workingBoard, turn),
     depth: 1,
     nodes: context.nodes,
     elapsed: 0,
-    evaluation: evaluate(board, turn)
+    evaluation: evaluate(workingBoard, turn)
   };
+  let bestCandidates: RootCandidate[] = depth1?.candidates ?? [{ from: completed.from, to: completed.to, score: completed.score }];
 
   for (let depth = 2; depth <= config.depth; depth += 1) {
-    const result = searchAtDepth(board, turn, depth, context, config.quiescence);
-    if (!result || context.stopped) break;
-    completed = result;
+    const prevBest: PackedMove = {
+      fromX: completed.from[0],
+      fromY: completed.from[1],
+      toX: completed.to[0],
+      toY: completed.to[1]
+    };
+    const outcome = searchAtDepth(workingBoard, rootHash, turn, depth, context, config.quiescence, prevBest, config.noise);
+    if (!outcome || context.stopped) break;
+    completed = outcome.best;
+    bestCandidates = outcome.candidates;
+    if (completed.score > MATE_THRESHOLD) break;
   }
 
-  if (config.noise > 0) {
-    const rootMoves = orderedMoves(board, turn, context);
-    const perturbed = rootMoves
-      .map((move) => {
-        const next = applySearchMove(board, move);
-        const score = evaluate(next, turn) + (Math.random() * 2 - 1) * config.noise;
-        return { from: move.from, to: move.to, score };
-      })
-      .sort((a, b) => b.score - a.score)
-      .slice(0, level === 'easy' ? 4 : 2);
-    const chosen = perturbed[Math.floor(Math.random() * perturbed.length)] ?? completed;
-    completed = { ...completed, from: chosen.from, to: chosen.to };
+  // Apply controlled variety ONLY among moves whose deep Negamax search score
+  // is within `config.noise` of the best move—never discarding search results or hanging pieces.
+  if (config.noise > 0 && completed.score < MATE_THRESHOLD && bestCandidates.length > 1) {
+    const threshold = completed.score - config.noise;
+    const safePool = bestCandidates
+      .filter((candidate) => candidate.score >= threshold && candidate.score > -MATE_THRESHOLD)
+      .sort((a, b) => (b.score + (Math.random() * 2 - 1) * config.noise * 0.5) - (a.score + (Math.random() * 2 - 1) * config.noise * 0.5))
+      .slice(0, config.maxCandidates);
+
+    const chosen = safePool[0];
+    if (chosen) {
+      completed = {
+        ...completed,
+        from: chosen.from,
+        to: chosen.to,
+        score: chosen.score,
+        evaluation: chosen.score
+      };
+    }
   }
 
   return {

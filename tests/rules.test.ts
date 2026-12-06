@@ -16,8 +16,9 @@ import {
   applyMoveToSnapshot,
   createGameSnapshot
 } from '../src/engine/game';
-import { getAiMove } from '../src/engine/ai';
+import { getAiMove, searchBestMove } from '../src/engine/ai';
 import { findOpeningMove } from '../src/engine/openings';
+import { computeZobristHash, pieceZobristKey, SIDE_TO_MOVE_KEY } from '../src/engine/zobrist';
 import { NOTATION_EXPECTATIONS } from '../src/i18n/chess';
 
 describe('Chinese chess rules', () => {
@@ -196,6 +197,119 @@ describe('Chinese chess rules', () => {
       board = applyBoardMove(board, move!.from, move!.to);
       turn = turn === 'red' ? 'black' : 'red';
     }
+  });
+
+  it('finds forced mate-in-1 reliably on medium difficulty without noise overriding search', () => {
+    // Black general at (4,0), red chariot at (1,1) cuts off rank 1, red chariot at (0,2) delivers mate-in-1 via (0,2)->(0,0)
+    const board = parseBoard([
+      '....k....',
+      '.R.......',
+      'R........',
+      '.........',
+      '.........',
+      '.........',
+      '.........',
+      '.........',
+      '.........',
+      '...K.....'
+    ]);
+    // Run 5 times to ensure medium noise never discards a forced mate
+    for (let run = 0; run < 5; run += 1) {
+      const result = searchBestMove(board, 'red', 'medium', 400);
+      expect(result).not.toBeNull();
+      const after = applyBoardMove(board, result!.from, result!.to);
+      expect(isInCheck(after, 'black')).toBe(true);
+      expect(hasAnyLegalMove(after, 'black')).toBe(false);
+    }
+  });
+
+  it('detects perpetual check as a loss for the checking side', () => {
+    const board = parseBoard([
+      '....k....',
+      '.........',
+      '.........',
+      '.........',
+      '.........',
+      '.........',
+      '.........',
+      '.........',
+      '....R....',
+      '...K.....'
+    ]);
+    let snapshot = createGameSnapshot(board);
+    // Red chariot checks on file 4, black general steps to (5,0), red checks on file 5, black returns to (4,0)
+    snapshot = applyMoveToSnapshot(snapshot, [4, 8], [4, 2]).snapshot;
+    snapshot = applyMoveToSnapshot(snapshot, [4, 0], [5, 0]).snapshot;
+    for (let rep = 0; rep < 3 && snapshot.status === 'playing'; rep += 1) {
+      snapshot = applyMoveToSnapshot(snapshot, [4, 2], [5, 2]).snapshot;
+      if (snapshot.status !== 'playing') break;
+      snapshot = applyMoveToSnapshot(snapshot, [5, 0], [4, 0]).snapshot;
+      if (snapshot.status !== 'playing') break;
+      snapshot = applyMoveToSnapshot(snapshot, [5, 2], [4, 2]).snapshot;
+      if (snapshot.status !== 'playing') break;
+      snapshot = applyMoveToSnapshot(snapshot, [4, 0], [5, 0]).snapshot;
+    }
+    expect(snapshot.status).toBe('ended');
+    expect(snapshot.result?.reason).toBe('perpetual-check');
+    expect(snapshot.result?.winner).toBe('black');
+  });
+
+  it('detects perpetual chase of an undefended piece as a loss for the chasing side', () => {
+    const board = parseBoard([
+      '....k....',
+      '.........',
+      '.........',
+      '......n..',
+      '.........',
+      '.........',
+      '.........',
+      '.........',
+      '......R..',
+      '...K.....'
+    ]);
+    // Red chariot at (6,8) chases undefended black horse between (6,3) and (8,2)
+    let snapshot = createGameSnapshot(board);
+    snapshot = applyMoveToSnapshot(snapshot, [6, 8], [6, 5]).snapshot; // attacks (6,3)
+    snapshot = applyMoveToSnapshot(snapshot, [6, 3], [8, 2]).snapshot; // horse flees to (8,2)
+    for (let rep = 0; rep < 3 && snapshot.status === 'playing'; rep += 1) {
+      snapshot = applyMoveToSnapshot(snapshot, [6, 5], [8, 5]).snapshot; // chases (8,2)
+      if (snapshot.status !== 'playing') break;
+      snapshot = applyMoveToSnapshot(snapshot, [8, 2], [6, 3]).snapshot; // horse flees to (6,3)
+      if (snapshot.status !== 'playing') break;
+      snapshot = applyMoveToSnapshot(snapshot, [8, 5], [6, 5]).snapshot; // chases (6,3)
+      if (snapshot.status !== 'playing') break;
+      snapshot = applyMoveToSnapshot(snapshot, [6, 3], [8, 2]).snapshot; // horse flees to (8,2)
+    }
+    expect(snapshot.status).toBe('ended');
+    expect(snapshot.result?.reason).toBe('perpetual-chase');
+    expect(snapshot.result?.winner).toBe('black');
+  });
+
+  it('disambiguates multi-file duplicate soldiers in Chinese notation', () => {
+    const board = parseBoard([
+      '....k....',
+      '.........',
+      '..P...P..',
+      '..P...P..',
+      '.........',
+      '.........',
+      '.........',
+      '.........',
+      '.........',
+      '....K....'
+    ]);
+    // Red soldiers at x=2 (file 七) rows 2,3 and x=6 (file 三) rows 2,3
+    expect(toChineseNotation(board, [2, 2], [3, 2])).toBe('前兵七平六');
+    expect(toChineseNotation(board, [6, 3], [6, 2])).toBe('后兵三进一');
+  });
+
+  it('keeps incremental Zobrist hash identical to full hash', () => {
+    const board = createInitialBoard();
+    const initialHash = computeZobristHash(board, 'red');
+    const piece = board[7][1]!;
+    const after = applyBoardMove(board, [1, 7], [4, 7]);
+    const incremental = initialHash ^ SIDE_TO_MOVE_KEY ^ pieceZobristKey(piece, 1, 7) ^ pieceZobristKey(piece, 4, 7);
+    expect(incremental).toBe(computeZobristHash(after, 'black'));
   });
 
 });

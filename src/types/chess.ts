@@ -41,6 +41,7 @@ export type GameOverReason =
   | 'agreement'
   | 'repetition-draw'
   | 'perpetual-check'
+  | 'perpetual-chase'
   | 'disconnect';
 
 export interface GameResult {
@@ -158,6 +159,7 @@ export interface OnlineActionResult {
 
 export interface PlayerProfile {
   id: string;
+  friendCode?: string;
   name: string;
   createdAt: number;
   gamesPlayed: number;

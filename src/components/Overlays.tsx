@@ -58,6 +58,7 @@ const reasonText: Record<GameResult['reason'], string> = {
   agreement: copy.result.agreement,
   'repetition-draw': copy.result.repetitionDraw,
   'perpetual-check': copy.result.perpetualCheck,
+  'perpetual-chase': copy.result.perpetualChase,
   disconnect: '对手断线超时'
 };
 

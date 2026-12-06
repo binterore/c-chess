@@ -15,6 +15,7 @@ import type {
 } from '../types/chess';
 import { BOARD_CELL, BOARD_TOP, createBattlefield, type Battlefield } from './battlefield';
 import { makeGlyphTexture, palette } from './materials';
+import { disposeObject3D } from './sceneCleanup';
 import {
   createPieceObject,
   setPieceSelected,
@@ -122,7 +123,11 @@ export class ChessScene {
   private checkPulseStart = 0;
   private shakeTime = 0;
   private shakeIntensity = 0;
+  private shakeOffset = new THREE.Vector3();
   private destroyed = false;
+  private hidden = typeof document !== 'undefined' && document.hidden;
+  private controlsActive = false;
+  private lastStaticRender = 0;
   private hovered: Position | null = null;
   private autoReduced = false;
   private performanceFrames = 0;
@@ -239,6 +244,26 @@ export class ChessScene {
     this.composer = composer;
   }
 
+  private handleControlsStart = (): void => {
+    this.controlsActive = true;
+  };
+
+  private handleControlsEnd = (): void => {
+    this.controlsActive = false;
+  };
+
+  private handleVisibilityChange = (): void => {
+    this.hidden = document.hidden;
+    if (this.destroyed) return;
+    if (this.hidden) {
+      cancelAnimationFrame(this.animationFrame);
+      this.animationFrame = 0;
+    } else if (!this.animationFrame) {
+      this.clock.getDelta();
+      this.animate();
+    }
+  };
+
   private bindEvents(): void {
     const canvas = this.renderer.domElement;
     canvas.addEventListener('pointerdown', this.handlePointerDown);
@@ -246,6 +271,9 @@ export class ChessScene {
     canvas.addEventListener('pointermove', this.handlePointerMove);
     canvas.addEventListener('pointerleave', this.handlePointerLeave);
     canvas.addEventListener('contextmenu', this.preventContextMenu);
+    this.controls.addEventListener('start', this.handleControlsStart);
+    this.controls.addEventListener('end', this.handleControlsEnd);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
   }
 
   private getOptimalCameraPosition(flipped: boolean): THREE.Vector3 {
@@ -422,20 +450,7 @@ export class ChessScene {
   }
 
   private disposeObject(object: THREE.Object3D): void {
-    object.traverse((child) => {
-      if (child instanceof THREE.Mesh || child instanceof THREE.Points || child instanceof THREE.Line) {
-        child.geometry.dispose();
-        const materials = Array.isArray(child.material) ? child.material : [child.material];
-        materials.forEach((material) => {
-          if (material instanceof THREE.MeshStandardMaterial) material.map?.dispose();
-          if (material instanceof THREE.MeshBasicMaterial) material.map?.dispose();
-          material.dispose();
-        });
-      } else if (child instanceof THREE.Sprite) {
-        child.material.map?.dispose();
-        child.material.dispose();
-      }
-    });
+    disposeObject3D(object);
   }
 
   setSelection(pieceId: string | null, moves: Position[]): void {
@@ -1211,11 +1226,39 @@ export class ChessScene {
   }
 
   private animate = (): void => {
-    if (this.destroyed) return;
+    if (this.destroyed || this.hidden) {
+      this.animationFrame = 0;
+      return;
+    }
     this.animationFrame = requestAnimationFrame(this.animate);
+    const now = performance.now();
+
+    const isStaticFrame =
+      this.intensity === 'off' &&
+      !this.activeMove &&
+      this.moveQueue.length === 0 &&
+      !this.cameraTween &&
+      this.shakeTime <= 0 &&
+      !this.controlsActive &&
+      !this.cinematicEnding &&
+      !this.idle &&
+      !this.checkedId &&
+      this.fadingMeshes.length === 0 &&
+      !this.bursts.some((burst) => burst.points.visible);
+
+    if (isStaticFrame && now - this.lastStaticRender < 120) {
+      return;
+    }
+    this.lastStaticRender = now;
+
+    // Remove previous frame's transient shake offset so camera position never drifts
+    if (this.shakeOffset.lengthSq() > 0) {
+      this.camera.position.sub(this.shakeOffset);
+      this.shakeOffset.set(0, 0, 0);
+    }
+
     const delta = Math.min(this.clock.getDelta(), 0.05);
     const elapsed = this.clock.getElapsedTime();
-    const now = performance.now();
     if (this.intensity === 'full' && !this.autoReduced) {
       if (this.performanceStarted === 0) this.performanceStarted = elapsed;
       this.performanceFrames += 1;
@@ -1238,10 +1281,14 @@ export class ChessScene {
     this.controls.update();
 
     if (this.shakeTime > 0) {
-      this.shakeTime -= delta;
+      this.shakeTime = Math.max(0, this.shakeTime - delta);
       const factor = Math.max(0, this.shakeTime / 0.12);
-      this.camera.position.x += (Math.random() - 0.5) * this.shakeIntensity * factor;
-      this.camera.position.y += (Math.random() - 0.5) * this.shakeIntensity * factor;
+      this.shakeOffset.set(
+        (Math.random() - 0.5) * this.shakeIntensity * factor,
+        (Math.random() - 0.5) * this.shakeIntensity * factor,
+        0
+      );
+      this.camera.position.add(this.shakeOffset);
     }
 
     if (this.composer) this.composer.render();
@@ -1251,18 +1298,45 @@ export class ChessScene {
   dispose(): void {
     this.destroyed = true;
     cancelAnimationFrame(this.animationFrame);
+    this.animationFrame = 0;
     this.resizeObserver.disconnect();
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     const canvas = this.renderer.domElement;
     canvas.removeEventListener('pointerdown', this.handlePointerDown);
     canvas.removeEventListener('pointerup', this.handlePointerUp);
     canvas.removeEventListener('pointermove', this.handlePointerMove);
     canvas.removeEventListener('pointerleave', this.handlePointerLeave);
     canvas.removeEventListener('contextmenu', this.preventContextMenu);
+    this.controls.removeEventListener('start', this.handleControlsStart);
+    this.controls.removeEventListener('end', this.handleControlsEnd);
     this.controls.dispose();
     this.composer?.dispose();
+    if (this.activeMove?.projectile) {
+      this.effectsRoot.remove(this.activeMove.projectile);
+      this.disposeObject(this.activeMove.projectile);
+    }
+    this.activeMove = null;
+    this.moveQueue = [];
     this.pieces.forEach((piece) => this.disposeObject(piece));
+    this.pieces.clear();
+    this.bursts.forEach((burst) => {
+      this.effectsRoot.remove(burst.points);
+      burst.points.geometry.dispose();
+      burst.points.material.dispose();
+    });
+    this.bursts = [];
+    this.fadingMeshes.forEach((effect) => {
+      this.effectsRoot.remove(effect.mesh);
+      effect.mesh.geometry.dispose();
+      effect.mesh.material.dispose();
+    });
+    this.fadingMeshes = [];
     this.markersRoot.children.forEach((child) => this.disposeObject(child));
+    this.markersRoot.clear();
     this.effectsRoot.children.forEach((child) => this.disposeObject(child));
+    this.effectsRoot.clear();
+    this.battlefield.dispose();
+    this.scene.clear();
     this.renderer.dispose();
     canvas.remove();
   }

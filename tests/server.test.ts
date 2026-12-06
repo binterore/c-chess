@@ -114,9 +114,16 @@ describe('online server', () => {
     expect(rematch.status).toBe('playing');
     expect(rematch.gameId).not.toBe(oldGameId);
 
-    const friend = await ack<OnlineActionResult>(a, 'add_friend', { token: tokenA, friendToken: tokenB });
+    // Friend system uses public friendCode and never accepts or leaks private tokens
+    const rawTokenFriend = await ack<OnlineActionResult>(a, 'add_friend', { token: tokenA, friendCode: tokenB });
+    expect(rawTokenFriend.success).toBe(false);
+    const friendCodeB = matched.profile?.friendCode;
+    expect(friendCodeB).toBeTruthy();
+    const friend = await ack<OnlineActionResult>(a, 'add_friend', { token: tokenA, friendCode: friendCodeB });
     expect(friend.success).toBe(true);
     expect(friend.friends?.map((profile) => profile.name)).toContain('B');
+    expect(friend.friends?.[0]?.id).toBe(friendCodeB);
+    expect(friend.friends?.[0]?.id).not.toBe(tokenB);
     const recordId = history.records?.find((record) => record.mode === 'online')?.id;
     const deleted = await ack<OnlineActionResult>(a, 'delete_history', { token: tokenA, recordId });
     expect(deleted.records?.some((record) => record.id === recordId)).toBe(false);
@@ -173,6 +180,36 @@ describe('online server', () => {
     const accepted = await ack<OnlineActionResult>(guest, 'join_room', { roomId: created.roomId, name: 'Guest', token: 'server-private-guest', password: 'secret-pass' });
     expect(accepted.success).toBe(true);
     expect(accepted.role).toBe('player');
+
+    // sync_room must also enforce password for non-player spectators and track spectatorCount
+    const snooper = connect();
+    await event(snooper, 'connect');
+    const snooperDenied = await ack<OnlineActionResult>(snooper, 'sync_room', { roomId: created.roomId, token: 'server-private-snooper' });
+    expect(snooperDenied.success).toBe(false);
+    expect(snooperDenied.error).toBe('PASSWORD_REQUIRED');
+
+    const snooperAccepted = await ack<OnlineActionResult>(snooper, 'sync_room', { roomId: created.roomId, token: 'server-private-snooper', password: 'secret-pass' });
+    expect(snooperAccepted.success).toBe(true);
+    expect(snooperAccepted.role).toBe('spectator');
+    expect(snooperAccepted.room?.spectatorCount).toBe(1);
+
+    // save_history must reject forged online records
+    const forged = await ack<OnlineActionResult>(host, 'save_history', {
+      token: 'server-private-host',
+      record: {
+        id: 'forged-online',
+        mode: 'online',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        redName: 'Host',
+        blackName: 'Guest',
+        initialBoard: accepted.room?.game.board,
+        initialTurn: 'red',
+        history: []
+      }
+    });
+    expect(forged.success).toBe(false);
+    expect(forged.error).toBe('INVALID_RECORD');
   });
 
 });

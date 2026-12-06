@@ -11,7 +11,7 @@ RUN pnpm install --frozen-lockfile
 COPY . .
 RUN pnpm build
 
-# Production stage
+# Production stage — ships only precompiled client/server bundles & Node runtime deps
 FROM node:22-alpine AS runner
 
 WORKDIR /app
@@ -25,10 +25,9 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --prod --frozen-lockfile
 
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/server ./server
-COPY --from=builder /app/src ./src
+COPY --from=builder /app/dist-server ./dist-server
 RUN mkdir -p /app/data
 
 EXPOSE 3001
 
-CMD ["pnpm", "start"]
+CMD ["node", "dist-server/index.mjs"]

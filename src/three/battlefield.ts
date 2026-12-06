@@ -3,6 +3,7 @@ import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.j
 import { copy } from '../i18n';
 import type { EffectIntensity } from '../types/chess';
 import { makeBoardTexture, makeStoneTexture, palette } from './materials';
+import { disposeObject3D } from './sceneCleanup';
 
 export const BOARD_TOP = 0.34;
 export const BOARD_CELL = 1.02;
@@ -14,6 +15,7 @@ export interface Battlefield {
   flames: THREE.Mesh[];
   torchLights: THREE.PointLight[];
   update: (elapsed: number, delta: number, intensity: EffectIntensity) => void;
+  dispose: () => void;
 }
 
 function makeBannerTexture(glyph: string): THREE.CanvasTexture {
@@ -438,5 +440,15 @@ export function createBattlefield(scene: THREE.Scene, intensity: EffectIntensity
     }
   };
 
-  return { group, dustGeometry, emberGeometry, flames: flameList, torchLights, update };
+  const dispose = () => {
+    disposeObject3D(group);
+    scene.remove(group);
+    keyLight.shadow.map?.dispose();
+    scene.remove(ambient, keyLight, fillLight);
+    ambient.dispose();
+    keyLight.dispose();
+    fillLight.dispose();
+  };
+
+  return { group, dustGeometry, emberGeometry, flames: flameList, torchLights, update, dispose };
 }
